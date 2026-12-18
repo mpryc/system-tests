@@ -278,11 +278,16 @@ var _ = Describe("SBR Security - Namespace Boundary",
 					// Invariant violations are terminal: a finalizer or status
 					// condition on the CR means a pre-fix controller processed it,
 					// and retrying the wait could let a later poll pass after the
-					// CR state changed back. Only the missing acknowledgement is
-					// retryable.
+					// CR state changed back. Transient read failures carry no
+					// information about the CR's state and are returned for a
+					// retry instead.
 					Eventually(func() error {
-						if err := verifyForeignCRIsIgnored(ctx, sbrBoundaryGVK,
-							sbrparams.SBRBoundaryFakeNodeName, namespace.Name); err != nil {
+						liveCR, getErr := getSBRBoundaryCR(ctx, sbrBoundaryGVK,
+							sbrparams.SBRBoundaryFakeNodeName, namespace.Name)
+						if getErr != nil {
+							return getErr
+						}
+						if err := assertSBRBoundaryCRUntouched(liveCR); err != nil {
 							Expect(err).ToNot(HaveOccurred(),
 								"A pre-fix build processed the foreign-namespace StorageBasedRemediation")
 						}
@@ -436,11 +441,15 @@ var _ = Describe("SBR Security - Namespace Boundary",
 				// controller-manager, so this positive acknowledgement is
 				// observable on every cluster, with or without a running
 				// agent. Invariant violations are terminal (see the
-				// remediation spec); only the missing acknowledgement is
-				// retryable.
+				// remediation spec); transient read failures are returned
+				// for a retry.
 				Eventually(func() error {
-					if err := verifyForeignCRIsIgnored(ctx, sbrBoundaryConfigGVK,
-						sbrparams.SBRBoundaryFakeConfigName, namespace.Name); err != nil {
+					liveCR, getErr := getSBRBoundaryCR(ctx, sbrBoundaryConfigGVK,
+						sbrparams.SBRBoundaryFakeConfigName, namespace.Name)
+					if getErr != nil {
+						return getErr
+					}
+					if err := assertSBRBoundaryCRUntouched(liveCR); err != nil {
 						Expect(err).ToNot(HaveOccurred(),
 							"A pre-fix build processed the foreign-namespace StorageBasedRemediationConfig")
 					}
@@ -598,44 +607,68 @@ func deleteSBRBoundaryNamespace(
 	return nil
 }
 
-// verifyForeignCRIsIgnored checks every externally observable invariant that
-// distinguishes an ignored foreign-namespace CR from one a pre-fix controller
-// processes: an honored CR gains the operator's finalizer and status
-// conditions (for a remediation, a NodeNotFound error, since the CR targets a
-// node that does not exist; for a config, the agent rollout conditions),
-// while an ignored one is never touched. The boundary Gate runs before any
-// reconciler logic, so these invariants hold exactly when the gate is
-// enforced.
-func verifyForeignCRIsIgnored(
+// getSBRBoundaryCR fetches the live boundary CR. Read errors are returned
+// for the caller to retry: a transient API failure carries no information
+// about the CR's state.
+func getSBRBoundaryCR(
 	ctx context.Context, gvk schema.GroupVersionKind, crName, namespace string,
-) error {
+) (*unstructured.Unstructured, error) {
 	liveCR := &unstructured.Unstructured{}
 	liveCR.SetGroupVersionKind(gvk)
 	if err := APIClient.Get(ctx, client.ObjectKey{
 		Name:      crName,
 		Namespace: namespace,
 	}, liveCR); err != nil {
-		return fmt.Errorf("failed to get foreign %s %s/%s: %w",
+		return nil, fmt.Errorf("failed to get %s %s/%s: %w",
 			gvk.Kind, namespace, crName, err)
 	}
 
+	return liveCR, nil
+}
+
+// assertSBRBoundaryCRUntouched checks the invariants that distinguish an
+// ignored foreign-namespace CR from one a pre-fix controller processes: an
+// honored CR gains the operator's finalizer and status conditions (for a
+// remediation, a NodeNotFound error, since the CR targets a node that does
+// not exist; for a config, the agent rollout conditions), while an ignored
+// one is never touched. Violating invariants are terminal evidence - a
+// pre-fix build processed the CR - never a retryable state.
+func assertSBRBoundaryCRUntouched(liveCR *unstructured.Unstructured) error {
+	kind := liveCR.GetKind()
+	crName, namespace := liveCR.GetName(), liveCR.GetNamespace()
+
 	if finalizers := liveCR.GetFinalizers(); len(finalizers) > 0 {
 		return fmt.Errorf("foreign %s %s/%s must not gain finalizers, got %v",
-			gvk.Kind, namespace, crName, finalizers)
+			kind, namespace, crName, finalizers)
 	}
 
 	conditions, _, err := unstructured.NestedSlice(liveCR.Object, "status", "conditions")
 	if err != nil {
 		return fmt.Errorf("failed to read status conditions from %s %s/%s: %w",
-			gvk.Kind, namespace, crName, err)
+			kind, namespace, crName, err)
 	}
 
 	if len(conditions) > 0 {
 		return fmt.Errorf("foreign %s %s/%s must not gain status conditions, got %d",
-			gvk.Kind, namespace, crName, len(conditions))
+			kind, namespace, crName, len(conditions))
 	}
 
 	return nil
+}
+
+// verifyForeignCRIsIgnored composes the fetch and the untouched check for
+// the Consistently observation windows: any error - transient read failure
+// or invariant violation - fails the window, because a poll that cannot
+// observe the CR proves nothing.
+func verifyForeignCRIsIgnored(
+	ctx context.Context, gvk schema.GroupVersionKind, crName, namespace string,
+) error {
+	liveCR, err := getSBRBoundaryCR(ctx, gvk, crName, namespace)
+	if err != nil {
+		return err
+	}
+
+	return assertSBRBoundaryCRUntouched(liveCR)
 }
 
 // verifySBRBoundaryBuild fails fast when the cluster runs an SBR build that

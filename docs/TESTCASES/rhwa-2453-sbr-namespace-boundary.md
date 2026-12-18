@@ -4,7 +4,7 @@
 
 | Field                        | Value |
 | ---------------------------- | ----- |
-| Jira                         | [RHWA-2453](https://redhat.atlassian.com/browse/RHWA-2453) |
+| Jira                         | [RHWA-2453](https://redhat.atlassian.net/browse/RHWA-2453) |
 | `reportxml.ID`               | `2453` |
 | Polarion (legacy) — OPTIONAL | None |
 | Operators                    | SBR candidate build containing [storage-based-remediation PR #235](https://github.com/medik8s/storage-based-remediation/pull/235) |
